@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ArrowUpRight, Code2, Github, Layers3 } from 'lucide-react'
 import { profile, projects } from '../data/portfolio'
 
@@ -165,8 +165,9 @@ async function fetchText(url, signal) {
 
 async function loadGitHubActivity(signal) {
   // shortcut: /api/github-contributions only exists in Vite dev/preview unless a host proxy is added; falls through to public APIs in static deploys.
+  const bust = Date.now()
   const loaders = [
-    async () => parseGitHubContributionsHtml(await fetchText(GITHUB_PROXY_URL, signal)),
+    async () => parseGitHubContributionsHtml(await fetchText(`${GITHUB_PROXY_URL}?_=${bust}`, signal)),
     async () => normalizeGitHub(await fetchJson(GITHUB_ACTIVITY_URL, signal)),
     async () => normalizeGitHubEvents(await fetchJson(GITHUB_EVENTS_URL, signal)),
   ]
@@ -276,6 +277,7 @@ function ActivityCard({ icon: Icon, title, subtitle, description, status, profil
 }
 
 function ContributionGraph({ days, label }) {
+  const viewportRef = useRef(null)
   const firstDate = new Date(`${days[0].date}T00:00:00`)
   const offset = (firstDate.getDay() + 6) % 7
   const cells = [...Array(offset).fill(null), ...days]
@@ -284,9 +286,15 @@ function ContributionGraph({ days, label }) {
     weeks.push(cells.slice(index, index + 7))
   }
 
+  useEffect(() => {
+    if (viewportRef.current) {
+      viewportRef.current.scrollLeft = viewportRef.current.scrollWidth
+    }
+  }, [days])
+
   return (
     <div className="activity-calendar" role="img" aria-label={label}>
-      <div className="calendar-viewport">
+      <div className="calendar-viewport" ref={viewportRef}>
         <div className="calendar-months" aria-hidden="true" style={{ gridTemplateColumns: `repeat(${weeks.length}, var(--calendar-column-size))` }}>
           {weeks.map((week, index) => {
             const date = week.find(Boolean)?.date
