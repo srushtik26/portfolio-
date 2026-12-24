@@ -8,7 +8,7 @@ export const profile = {
   tuf: 'https://takeuforward.org/profile/srushhh26',
   resume: '',
   tufProgress: {
-    solved: 41,
+    solved: 59,
     total: 1457,
     verifiedOn: '2026-10-22',
   },
