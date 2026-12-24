@@ -2,11 +2,14 @@ import { useEffect, useState } from 'react'
 import { ArrowUpRight, Code2, Github, Layers3 } from 'lucide-react'
 import { profile, projects } from '../data/portfolio'
 
-const GITHUB_ACTIVITY_URL = 'https://github-contributions-api.jogruber.de/v4/srushtik26?y=last'
+const GITHUB_USERNAME = 'srushtik26'
+const GITHUB_PROXY_URL = '/api/github-contributions'
+const GITHUB_ACTIVITY_URL = `https://github-contributions-api.jogruber.de/v4/${GITHUB_USERNAME}?y=last`
+const GITHUB_EVENTS_URL = `https://api.github.com/users/${GITHUB_USERNAME}/events/public?per_page=100`
 const LEETCODE_PROFILE_URL = 'https://leetcode-api-pied.vercel.app/user/Srushtikadam26'
 const LEETCODE_CALENDAR_URL = (year) => `https://leetcode-api-pied.vercel.app/user/Srushtikadam26/calendar?year=${year}`
 const LEETCODE_FALLBACK_URL = 'https://leetcode-api-faisalshohag.vercel.app/Srushtikadam26'
-const CACHE_PREFIX = 'srushti-public-activity-v1:'
+const CACHE_PREFIX = 'srushti-public-activity-v2:'
 const CACHE_DURATION = 30 * 60 * 1000
 
 function contributionLevel(count) {
@@ -50,7 +53,71 @@ function normalizeGitHub(payload) {
     .sort((a, b) => a.date.localeCompare(b.date))
 
   if (!contributions.length) throw new Error('GitHub returned no contribution days.')
-  return { total: payload.total.lastYear, contributions }
+  return { total: payload.total.lastYear, contributions, unit: 'contributions in the last year', source: 'api' }
+}
+
+function parseGitHubContributionsHtml(html) {
+  const doc = new DOMParser().parseFromString(html, 'text/html')
+  const cells = Array.from(doc.querySelectorAll('[data-date][data-level]'))
+  if (!cells.length) throw new Error('GitHub contributions HTML did not contain calendar cells.')
+
+  const tooltipCounts = new Map()
+  for (const tip of doc.querySelectorAll('tool-tip[for]')) {
+    const match = tip.textContent?.trim().match(/^(\d[\d,]*)\s+contribution/i)
+    tooltipCounts.set(tip.getAttribute('for'), match ? Number(match[1].replace(/,/g, '')) : 0)
+  }
+
+  const contributions = cells
+    .map((cell) => {
+      const date = cell.getAttribute('data-date')
+      const level = Number(cell.getAttribute('data-level'))
+      const count = tooltipCounts.has(cell.id) ? tooltipCounts.get(cell.id) : (level > 0 ? level : 0)
+      return {
+        date,
+        count,
+        level: Number.isInteger(level) && level >= 0 && level <= 4 ? level : contributionLevel(count),
+      }
+    })
+    .filter((entry) => /^\d{4}-\d{2}-\d{2}$/.test(entry.date))
+    .sort((a, b) => a.date.localeCompare(b.date))
+
+  if (!contributions.length) throw new Error('GitHub returned no contribution days.')
+
+  const headingMatch = doc.body.textContent?.match(/(\d[\d,]*)\s+contributions?\s+in the last year/i)
+  const total = headingMatch
+    ? Number(headingMatch[1].replace(/,/g, ''))
+    : contributions.reduce((sum, day) => sum + day.count, 0)
+
+  return { total, contributions, unit: 'contributions in the last year', source: 'github' }
+}
+
+function normalizeGitHubEvents(events) {
+  if (!Array.isArray(events)) throw new Error('GitHub events response was not an array.')
+
+  const countsByDate = new Map()
+  for (const event of events) {
+    const date = typeof event?.created_at === 'string' ? event.created_at.slice(0, 10) : null
+    if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) continue
+    const weight = event.type === 'PushEvent' && Number.isFinite(event.payload?.size) && event.payload.size > 0
+      ? event.payload.size
+      : 1
+    countsByDate.set(date, (countsByDate.get(date) || 0) + weight)
+  }
+
+  const endIso = new Date().toISOString().slice(0, 10)
+  const startDate = new Date(`${endIso}T00:00:00Z`)
+  startDate.setUTCDate(startDate.getUTCDate() - 364)
+
+  const contributions = Array.from({ length: 365 }, (_, index) => {
+    const date = new Date(startDate)
+    date.setUTCDate(date.getUTCDate() + index)
+    const isoDate = date.toISOString().slice(0, 10)
+    const count = countsByDate.get(isoDate) || 0
+    return { date: isoDate, count, level: contributionLevel(count) }
+  })
+
+  const total = contributions.reduce((sum, day) => sum + day.count, 0)
+  return { total, contributions, unit: 'recent public events', source: 'events' }
 }
 
 function normalizeLeetCode(payload) {
@@ -85,12 +152,36 @@ function normalizeLeetCode(payload) {
 }
 
 async function fetchJson(url, signal) {
-  const response = await fetch(url, { signal })
+  const response = await fetch(url, { signal, cache: 'no-store' })
   if (!response.ok) throw new Error(`Activity service returned HTTP ${response.status}.`)
   return response.json()
 }
 
-const loadGitHubActivity = async (signal) => normalizeGitHub(await fetchJson(GITHUB_ACTIVITY_URL, signal))
+async function fetchText(url, signal) {
+  const response = await fetch(url, { signal, cache: 'no-store' })
+  if (!response.ok) throw new Error(`Activity service returned HTTP ${response.status}.`)
+  return response.text()
+}
+
+async function loadGitHubActivity(signal) {
+  // shortcut: /api/github-contributions only exists in Vite dev/preview unless a host proxy is added; falls through to public APIs in static deploys.
+  const loaders = [
+    async () => parseGitHubContributionsHtml(await fetchText(GITHUB_PROXY_URL, signal)),
+    async () => normalizeGitHub(await fetchJson(GITHUB_ACTIVITY_URL, signal)),
+    async () => normalizeGitHubEvents(await fetchJson(GITHUB_EVENTS_URL, signal)),
+  ]
+
+  let lastError
+  for (const attempt of loaders) {
+    try {
+      return await attempt()
+    } catch (error) {
+      if (signal.aborted) throw error
+      lastError = error
+    }
+  }
+  throw lastError
+}
 
 async function loadLeetCodeActivity(signal) {
   const year = new Date().getFullYear()
@@ -133,7 +224,7 @@ function useActivityData(key, load) {
     const timeout = window.setTimeout(() => {
       timedOut = true
       controller.abort()
-    }, 9000)
+    }, 15000)
 
     load(controller.signal)
       .then((data) => {
@@ -247,8 +338,8 @@ function GitHubCard() {
     >
       {data ? (
         <>
-          <div className="activity-statline"><strong>{data.total}</strong><span>contributions in the last year</span></div>
-          <ContributionGraph days={data.contributions} label={`GitHub contribution activity over the last year. ${data.total} contributions.`} />
+          <div className="activity-statline"><strong>{data.total}</strong><span>{data.unit || 'contributions in the last year'}</span></div>
+          <ContributionGraph days={data.contributions} label={`GitHub contribution activity. ${data.total} ${data.unit || 'contributions in the last year'}.`} />
         </>
       ) : (
         <div className="activity-fallback"><Github size={22} /><span>{status === 'loading' ? 'Fetching public contribution history…' : 'Open GitHub to view the contribution graph.'}</span></div>
@@ -261,7 +352,13 @@ function GitHubCard() {
         ))}
       </div>
       <p className="activity-attribution">
-        Contribution data: <a href="https://github-contributions-api.jogruber.de/" target="_blank" rel="noreferrer">GitHub Contributions API</a>.
+        {data?.source === 'github' ? (
+          <>Contribution data: live from <a href={profile.github} target="_blank" rel="noreferrer">GitHub</a>.</>
+        ) : data?.source === 'events' ? (
+          <>Activity data: live via <a href={profile.github} target="_blank" rel="noreferrer">GitHub Public Events API</a>.</>
+        ) : (
+          <>Contribution data: <a href="https://github-contributions-api.jogruber.de/" target="_blank" rel="noreferrer">GitHub Contributions API</a>.</>
+        )}
       </p>
     </ActivityCard>
   )
